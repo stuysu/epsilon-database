@@ -5,7 +5,8 @@
 --   psql -U supabase_admin -v drop_everything=yes -f DROP_ALL_TABLES.sql
 --
 -- Drops every table, view, function, procedure, enum/domain type and sequence
--- in public, the storage.objects upload policy, and the bulletin_importer role.
+-- in public, the private schema, the storage.objects upload policy, and the
+-- bulletin_importer role.
 -- Extensions, the auth/storage schemas and buckets are left alone.
 
 \if :{?drop_everything}
@@ -21,6 +22,8 @@
 \set ON_ERROR_STOP on
 
 BEGIN;
+
+DROP SCHEMA IF EXISTS private CASCADE;
 SET LOCAL client_min_messages = warning;
 
 DO $$
