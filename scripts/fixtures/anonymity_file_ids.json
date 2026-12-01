@@ -1,0 +1,14 @@
+[
+    {
+        "email": "ImPoRt-FiRsT@EXAMPLE.INVALID",
+        "googleDriveAnonymityFileId": "legacy_MixedCase_File_01"
+    },
+    {
+        "email": "import-second@example.invalid",
+        "googleDriveAnonymityFileId": "legacy_File_02"
+    },
+    {
+        "email": "missing-import@example.invalid",
+        "googleDriveAnonymityFileId": "legacy_Missing_User_03"
+    }
+]

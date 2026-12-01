@@ -21,6 +21,7 @@ BEGIN
       id text PRIMARY KEY,
       name text NOT NULL UNIQUE,
       owner uuid,
+      owner_id text,
       public boolean DEFAULT false,
       file_size_limit bigint,
       allowed_mime_types text[],
@@ -35,11 +36,14 @@ BEGIN
       bucket_id text REFERENCES storage.buckets (id),
       name text,
       owner uuid,
+      owner_id text,
       metadata jsonb,
       created_at timestamptz DEFAULT now(),
       updated_at timestamptz DEFAULT now()
     );
     ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+    -- storage-api grants these; RLS decides the rest
+    GRANT ALL ON storage.buckets, storage.objects TO anon, authenticated;
   END IF;
 
   IF to_regprocedure('storage.foldername(text)') IS NULL THEN

@@ -1,0 +1,5 @@
+[
+    { "_id": { "$oid": "6000000000000000000000b1" }, "email": "Migrate-First@Example.invalid", "googleDriveAnonymityFileId": "must-not-matter" },
+    { "_id": { "$oid": "6000000000000000000000b2" }, "email": "migrate-second@example.invalid" },
+    { "_id": { "$oid": "6000000000000000000000b3" }, "email": "not an email" }
+]
