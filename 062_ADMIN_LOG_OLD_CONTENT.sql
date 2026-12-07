@@ -1,4 +1,5 @@
 -- Keep the whole announcement in the admin log, and the text from before an edit.
+-- Pinning is logged as pin/unpin, not as an edit.
 
 BEGIN;
 
@@ -61,19 +62,32 @@ BEGIN
         INSERT INTO admin_actions (actor_id, action, target_type, target_id, details)
         VALUES (actor, 'create_room', 'room', NEW.id, jsonb_build_object('room', NEW.name));
     ELSIF TG_TABLE_NAME = 'announcements' THEN
-        INSERT INTO admin_actions (actor_id, action, details, old_content)
-        VALUES (
-            actor,
-            CASE TG_OP
-                WHEN 'INSERT' THEN 'post_announcement'
-                WHEN 'UPDATE' THEN 'edit_announcement'
-                ELSE 'delete_announcement'
-            END,
-            jsonb_build_object('title', coalesce(
-                CASE WHEN TG_OP = 'DELETE' THEN OLD.content ELSE NEW.content END, '')),
-            CASE WHEN TG_OP = 'UPDATE' AND OLD.content IS DISTINCT FROM NEW.content
-                THEN OLD.content END
-        );
+        IF TG_OP = 'UPDATE' AND OLD.content IS NOT DISTINCT FROM NEW.content
+            AND OLD.ends_at IS NOT DISTINCT FROM NEW.ends_at THEN
+            -- only the pin changed, so it isn't an edit
+            IF OLD.pinned IS DISTINCT FROM NEW.pinned THEN
+                INSERT INTO admin_actions (actor_id, action, details)
+                VALUES (
+                    actor,
+                    CASE WHEN NEW.pinned THEN 'pin_announcement' ELSE 'unpin_announcement' END,
+                    jsonb_build_object('title', coalesce(NEW.content, ''))
+                );
+            END IF;
+        ELSE
+            INSERT INTO admin_actions (actor_id, action, details, old_content)
+            VALUES (
+                actor,
+                CASE TG_OP
+                    WHEN 'INSERT' THEN 'post_announcement'
+                    WHEN 'UPDATE' THEN 'edit_announcement'
+                    ELSE 'delete_announcement'
+                END,
+                jsonb_build_object('title', coalesce(
+                    CASE WHEN TG_OP = 'DELETE' THEN OLD.content ELSE NEW.content END, '')),
+                CASE WHEN TG_OP = 'UPDATE' AND OLD.content IS DISTINCT FROM NEW.content
+                    THEN OLD.content END
+            );
+        END IF;
     END IF;
     RETURN NULL;
 END;
@@ -84,5 +98,7 @@ REVOKE ALL ON FUNCTION public.log_admin_table_change() FROM PUBLIC, anon, authen
 INSERT INTO public.schema_migrations (version, name, applied_by)
 VALUES ('062', '062_ADMIN_LOG_OLD_CONTENT.sql', current_user)
 ON CONFLICT (version) DO NOTHING;
+
+NOTIFY pgrst, 'reload schema';
 
 COMMIT;
