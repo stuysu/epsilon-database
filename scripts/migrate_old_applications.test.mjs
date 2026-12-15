@@ -3,7 +3,7 @@ import { readFile, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { generateMigrationSql, htmlToMarkdown, main, plainSummary, slugify, splitOrganizer } from './migrate_old_applications.mjs';
+import { color, generateMigrationSql, htmlToMarkdown, main, plainSummary, slugify, splitOrganizer } from './migrate_old_applications.mjs';
 
 const applicationsPath = new URL('./fixtures/old_applications.json', import.meta.url);
 const usersPath = new URL('./fixtures/old_users.json', import.meta.url);
@@ -30,7 +30,7 @@ test('applications keep their ObjectId and map status, anonymity and links', asy
     assert.ok(sql.includes("'2021-10-12T00:53:20.000Z'"), '$numberLong dates parse');
     assert.ok(sql.includes("'O''Neil says hi'"));
     assert.ok(!sql.includes('must-not-matter'));
-    assert.ok(!sql.includes('#123456'));
+    assert.ok(sql.includes("'#123456'"), 'colors come over');
 });
 
 test('slugs are cleaned, reserved words avoided and duplicates suffixed', async () => {
@@ -88,6 +88,12 @@ test('recent released results stay released; older ones are archived', async () 
     const { sql } = await load();
     assert.match(insertFor(sql, '5f1a2b3c4d5e6f7081920aa5'), /'full', 'results_released',[\s\S]*'2026-10-01T00:00:00.000Z'/);
     assert.match(insertFor(sql, '5f1a2b3c4d5e6f7081920aa2'), /'full', 'archived',[\s\S]*'2021-03-05T00:00:00.000Z'/);
+});
+
+test('colors keep only #rrggbb', () => {
+    assert.equal(color('#0693E3'), '#0693e3');
+    assert.equal(color('red'), null);
+    assert.equal(color(undefined), null);
 });
 
 test('organizers come from bracketed title prefixes and are listed for review', async () => {

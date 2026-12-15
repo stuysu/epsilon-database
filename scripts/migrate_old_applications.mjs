@@ -168,6 +168,12 @@ export function htmlToMarkdown(html) {
     return { markdown, dropped };
 }
 
+// the old site's picker gave #rrggbb; anything else is left out
+export const color = (value) => {
+    const hex = text(value).trim().toLowerCase();
+    return /^#[0-9a-f]{6}$/.test(hex) ? hex : null;
+};
+
 // "[Some Caucus] Role" becomes organizer "Some Caucus" and title "Role".
 export function splitOrganizer(title) {
     const match = /^\s*\[([^[\]]{1,80})\]\s*(\S.*)$/s.exec(title);
@@ -233,7 +239,7 @@ export function generateMigrationSql(applications, users, { now = Date.now() } =
         }
         let formUrl = text(app.link).trim() || null;
         if (formUrl?.startsWith('http://')) formUrl = `https://${formUrl.slice(7)}`;
-        // 055 accepts Google Forms links only
+        // 067 accepts Google Forms links only
         if (formUrl && !/^https:\/\/(docs\.google\.com\/forms\/|forms\.gle\/)/.test(formUrl)) {
             warn('has a form link that is not a Google Form, so it was dropped');
             formUrl = null;
@@ -273,11 +279,11 @@ export function generateMigrationSql(applications, users, { now = Date.now() } =
 
         blocks.push(`-- ${id}
 WITH inserted AS (
-INSERT INTO public.applications (public_id, slug, title, organizer, summary, description_md, form_url, anonymity, status, deadline, acceptance_md, rejection_md, results_released_at, created_at, updated_at)
+INSERT INTO public.applications (public_id, slug, title, organizer, summary, description_md, form_url, anonymity, status, deadline, acceptance_md, rejection_md, results_released_at, color, created_at, updated_at)
 VALUES (${sql(id)},
     CASE WHEN EXISTS (SELECT 1 FROM public.applications WHERE slug = ${sql(slug)} AND public_id <> ${sql(id)}) THEN ${sql(fallback)} ELSE ${sql(slug)} END,
     ${sql(title)}, ${sql(organizer ?? 'Student Union')}, ${sql(plainSummary(app.more))}, ${sql(description)}, ${sql(formUrl)}, '${anonymity}', '${appStatus}',
-    ${sql(date(app.deadline))}, ${sql(acceptance)}, ${sql(rejection)}, ${sql(released)},
+    ${sql(date(app.deadline))}, ${sql(acceptance)}, ${sql(rejection)}, ${sql(released)}, ${sql(color(app.color))},
     COALESCE(${sql(date(app.createdAt) ?? updatedAt)}::timestamptz, CURRENT_TIMESTAMP), COALESCE(${sql(updatedAt ?? date(app.createdAt))}::timestamptz, CURRENT_TIMESTAMP))
 ON CONFLICT (public_id) DO NOTHING
 RETURNING public_id)

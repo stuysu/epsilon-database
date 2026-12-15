@@ -24,7 +24,7 @@ deleted because someone thought it was a table.
 # Create buckets
 
 - public-files (make it public)
-- apply (make it public; writes are restricted to ADMIN/APPLICATIONS by migration 055)
+- apply (make it public; writes are restricted to ADMIN/APPLICATIONS by migration 067)
 - file size limit of 5MB
 
 # Configuring the Database
@@ -88,18 +88,40 @@ Refer to https://github.com/orgs/supabase/discussions/4885.
 The Postgres password cannot be changed via `.env` after initialization. Use
 `./change_password.sh` instead.
 
-## SU Applications (055)
+## Site permissions (067)
 
-Run the first `ALTER TYPE` statement in `055_CREATE_APPLICATIONS.sql` on its own
-and commit it before executing the rest of the file. The remaining statements
+Site admins grant these on the site's Permissions page (`/admin/permissions`).
+`ADMIN` passes every check and is the only one that can grant.
+
+| Permission      | Covers                                                          |
+| --------------- | --------------------------------------------------------------- |
+| `ADMIN`         | everything, plus users, settings and the full admin log         |
+| `CLUBS`         | clubs, charters, strikes, club messages, announcements, rooms, the club activity log and analytics |
+| `OPPORTUNITIES` | opportunities and bulletin imports                              |
+| `APPLICATIONS`  | SU Applications                                                 |
+| `VALENTINES`    | Valentines                                                      |
+
+Checks use `caller_has_site_perm('CLUBS')`. Grants and removals go to the admin
+log, and the last `ADMIN` can't be removed. Test with
+`tests/067_site_permissions_test.sql`.
+
+## SU Applications (067)
+
+`067_SU_APPLICATIONS.sql` holds SU Applications plus the site changes that
+ship with it: site permissions, application colors, Anonymity ID links and
+personal emails, post and announcement images, and the club admin log and
+analytics. Tests are `tests/067_*_test.sql`.
+
+Run the three `ALTER TYPE` statements at the top of `067_SU_APPLICATIONS.sql` on
+their own and commit them before executing the rest of the file. The remaining statements
 run in one transaction. Create the public `apply` Storage bucket separately.
 
-Run `psql -v ON_ERROR_STOP=1 -f tests/055_applications_test.sql` against a local
+Run `psql -v ON_ERROR_STOP=1 -f tests/067_applications_test.sql` against a local
 or disposable database after applying the migration, as the schema/type owner.
 On `localsb`, use this psql command for both migration and test scripts:
 
 ```bash
-docker exec -i supabase_db_localsb psql -X -U supabase_admin -d postgres -v ON_ERROR_STOP=1 < tests/055_applications_test.sql
+docker exec -i supabase_db_localsb psql -X -U supabase_admin -d postgres -v ON_ERROR_STOP=1 < tests/067_applications_test.sql
 ```
 
 `site_perms` is owned by `supabase_admin`, so `-U postgres` cannot alter it.
@@ -194,7 +216,7 @@ is the `results_saved_at` the caller loaded.
 - pg_cron runs `su-apply-close` every 5 minutes (`close_expired_applications()`
   closes open applications past their deadline) and `su-apply-purge` hourly
   (`purge_application_records()` drops old counters and unknown-ID tries 30
-  days after release). Both functions are internal. 055 creates its types and
+  days after release). Both functions are internal. 067 creates its types and
   tables, so it can't be rerun; `scripts/apply-migration.sh` records it.
 - `release_application_results` needs a closed application with results, a
   decision for every submitted ID and a message for each decision used, else
@@ -253,7 +275,7 @@ for the applications the caller manages.
 
 ### Apply storage setup
 
-Create the public bucket separately. Migration 055 contains the four `apply`
+Create the public bucket separately. Migration 067 contains the four `apply`
 policies (public SELECT; application-admin INSERT, UPDATE and DELETE).
 This bucket statement is provided for a human-run production setup; automated
 verification creates it on `localsb` only:
@@ -264,7 +286,7 @@ VALUES ('apply', 'apply', TRUE, 5242880, ARRAY['image/png', 'image/jpeg', 'image
 ON CONFLICT (id) DO NOTHING;
 ```
 
-Migration 055 installs the policy block below. After the helper function exists,
+Migration 067 installs the policy block below. After the helper function exists,
 this idempotent block can also be run by the database owner to ensure the four
 policies exist. Automated work runs it on `localsb` only, never production.
 
@@ -355,13 +377,13 @@ site running; moving its traffic or active applications is a separate cutover.
    provider, update its server configuration and verify access. No secret value
    belongs in frontend env, generated import SQL, commits or this README. Verify
    there is still no organization using URL `apply` before routing the new UI.
-2. **Apply final migration 055.** Use the schema/type owner's SQL connection.
-   Run only `ALTER TYPE site_perms ADD VALUE IF NOT EXISTS 'APPLICATIONS';` first
-   and commit it. Then run the remainder of final
-   `055_CREATE_APPLICATIONS.sql`, from `BEGIN` through `COMMIT`. It creates the
+2. **Apply migration 067.** Use the schema/type owner's SQL connection.
+   Run only the three `ALTER TYPE site_perms ADD VALUE IF NOT EXISTS ...;`
+   statements at the top first and commit them. Then run the remainder of
+   `067_SU_APPLICATIONS.sql`, from `BEGIN` through `COMMIT`. It creates the
    tables, admin-only base-table RLS, safe `applications_public` view, RPCs,
    triggers and storage policies. Do not wrap the enum addition and its first use
-   in one transaction. Do not drop/reapply 055 after real data exists.
+   in one transaction. Do not drop/reapply 067 after real data exists.
 3. **Create the public `apply` bucket.** Run the bucket SQL under “Apply storage
    setup” above and verify the four documented policies. Public reads are
    intentional; writes require ADMIN/APPLICATIONS. Never temporarily open writes
@@ -398,7 +420,7 @@ site running; moving its traffic or active applications is a separate cutover.
    returning user, a new-user setup, both anonymity modes, storage access and
    result consent using the QA checklist. The old-site cutover remains separate.
    Run the migration script again before release: its SQL now drops form links
-   that aren't Google Forms, which 055 refuses.
+   that aren't Google Forms, which 067 refuses.
 8. **At cutover, tighten OAuth.** Remove `https://applications.stuysu.org`
    from the client's authorized origins: Drive file properties are tied to the
    Cloud project, not the site, so a page left on the old origin could read
@@ -421,7 +443,8 @@ RETURNING user_id, permission;
 body with `dry_run: true` is always a dry run. Never set `send` on a local
 stack. Actual sending needs a separate approved change and SMTP delivery
 testing. If delivery fails after some batches, the response reports confirmed
-counts and the failed batch; check delivery before confirming a whole-list retry.
+counts and the failed batch. The same email can't be claimed twice, so send the
+rest by hand from the copied list.
 
 ## Offline migration of old applications
 

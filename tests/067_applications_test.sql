@@ -1,4 +1,4 @@
--- Run as the schema owner against a disposable/local database after migration 055.
+-- Run as the schema owner against a disposable/local database after migration 067 (067_SU_APPLICATIONS.sql).
 -- Every fixture and mutation is rolled back; failures abort the transaction.
 BEGIN;
 

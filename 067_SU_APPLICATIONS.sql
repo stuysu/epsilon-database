@@ -1,8 +1,23 @@
 ALTER TYPE site_perms ADD VALUE IF NOT EXISTS 'APPLICATIONS';
--- Run the statement above ON ITS OWN first and commit it before running the
--- remainder of this file: a new enum value cannot be used in its transaction.
+ALTER TYPE site_perms ADD VALUE IF NOT EXISTS 'CLUBS';
+ALTER TYPE site_perms ADD VALUE IF NOT EXISTS 'OPPORTUNITIES';
+-- Run the statements above ON THEIR OWN first and commit them before running
+-- the rest of this file: a new enum value can't be used in the transaction
+-- that adds it.
+--
+-- SU Applications and the site changes that ship with it, in one migration:
+--   1. SU Applications
+--   2. Site permissions (CLUBS, OPPORTUNITIES)
+--   3. Application colors
+--   4. Account to Anonymity ID links and personal emails
+--   5. Images in club posts and announcements
+--   6. Club admin activity log and analytics
 
 BEGIN;
+
+-- ============================================================
+-- SU Applications: tables, rules, results and cron jobs
+-- ============================================================
 
 CREATE TYPE application_anonymity  AS ENUM ('full', 'hybrid');
 CREATE TYPE application_status     AS ENUM ('draft', 'open', 'closed', 'results_released', 'archived');
@@ -1276,5 +1291,641 @@ USING (bucket_id = 'apply' AND (public.is_admin(public.current_user_id())
 CREATE EXTENSION IF NOT EXISTS pg_cron;
 SELECT cron.schedule('su-apply-close', '*/5 * * * *', 'SELECT public.close_expired_applications()');
 SELECT cron.schedule('su-apply-purge', '7 * * * *', 'SELECT public.purge_application_records()');
+
+-- ============================================================
+-- Site permissions: CLUBS and OPPORTUNITIES
+-- ============================================================
+
+-- Splits site admin work into permissions that ADMIN hands out from the
+-- Permissions page. ADMIN still passes every check.
+--   CLUBS          clubs, charters, strikes, messages, announcements, rooms
+--   OPPORTUNITIES  opportunities and bulletin imports
+-- Users and settings stay ADMIN-only; section 6 opens the club log and
+-- analytics to CLUBS.
+
+
+CREATE OR REPLACE FUNCTION public.caller_has_site_perm(perm site_perms)
+RETURNS boolean
+LANGUAGE sql
+STABLE SECURITY DEFINER
+SET search_path TO 'public'
+AS $$
+    SELECT EXISTS (
+        SELECT 1
+        FROM public.users u
+        JOIN public.permissions p ON p.user_id = u.id
+        WHERE u.email = (auth.jwt() ->> 'email')
+          AND p.permission IN ('ADMIN', perm)
+    );
+$$;
+
+REVOKE ALL ON FUNCTION public.caller_has_site_perm(site_perms) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.caller_has_site_perm(site_perms) TO authenticated, service_role;
+
+DO $$
+DECLARE
+    pol record;
+    q text;
+    c text;
+BEGIN
+    FOR pol IN
+        SELECT schemaname, tablename, policyname, qual, with_check
+        FROM pg_policies
+        WHERE (schemaname = 'public' AND tablename IN (
+                'announcements', 'attendance', 'meetings', 'memberships', 'organizationedits',
+                'organizations', 'orgmessages', 'pending_advisors', 'posts', 'room_blocks',
+                'room_grants', 'rooms', 'strikes'))
+           OR (schemaname = 'storage' AND tablename = 'objects')
+    LOOP
+        q := replace(pol.qual, 'caller_is_site_admin()', 'caller_has_site_perm(''CLUBS''::site_perms)');
+        c := replace(pol.with_check, 'caller_is_site_admin()', 'caller_has_site_perm(''CLUBS''::site_perms)');
+        IF q IS DISTINCT FROM pol.qual THEN
+            EXECUTE format('ALTER POLICY %I ON %I.%I USING (%s)', pol.policyname, pol.schemaname, pol.tablename, q);
+        END IF;
+        IF c IS DISTINCT FROM pol.with_check THEN
+            EXECUTE format('ALTER POLICY %I ON %I.%I WITH CHECK (%s)', pol.policyname, pol.schemaname, pol.tablename, c);
+        END IF;
+    END LOOP;
+
+    FOR pol IN
+        SELECT tablename, policyname FROM pg_policies
+        WHERE schemaname = 'public' AND tablename LIKE 'opportunit%'
+          AND policyname = 'Enable all access to site admins'
+    LOOP
+        EXECUTE format(
+            'ALTER POLICY %I ON public.%I USING ((SELECT caller_has_site_perm(''OPPORTUNITIES''::site_perms))) '
+            'WITH CHECK ((SELECT caller_has_site_perm(''OPPORTUNITIES''::site_perms)))',
+            pol.policyname, pol.tablename);
+    END LOOP;
+END $$;
+
+DO $$
+DECLARE
+    fn record;
+    def text;
+BEGIN
+    FOR fn IN
+        SELECT p.oid, p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public' AND p.proname IN (
+            'block_rooms', 'caller_leads_org', 'check_room_block', 'delete_room', 'force_reserve',
+            'get_room_share_partners', 'guard_membership_role', 'guard_organization_review',
+            'invite_room_share', 'room_meeting_cap', 'update_room', 'attendance_self_checkin_marks',
+            'meeting_checkin_code', 'set_organization_late_after', 'import_opportunity_bulletin',
+            'update_opportunity')
+    LOOP
+        def := pg_get_functiondef(fn.oid);
+        IF fn.proname IN ('import_opportunity_bulletin', 'update_opportunity') THEN
+            def := replace(def, 'p.permission = ''ADMIN''', 'p.permission IN (''ADMIN'', ''OPPORTUNITIES'')');
+        ELSE
+            def := replace(def, 'caller_is_site_admin()', 'caller_has_site_perm(''CLUBS'')');
+            def := replace(def, 'p.permission = ''ADMIN''', 'p.permission IN (''ADMIN'', ''CLUBS'')');
+            def := replace(def, 'permissions.permission = ''ADMIN''', 'permissions.permission IN (''ADMIN'', ''CLUBS'')');
+        END IF;
+        EXECUTE def;
+    END LOOP;
+END $$;
+
+-- keep at least one site admin
+CREATE OR REPLACE FUNCTION public.guard_last_site_admin()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public'
+AS $$
+BEGIN
+    IF OLD.permission = 'ADMIN'
+        AND (TG_OP = 'DELETE' OR NEW.permission <> 'ADMIN' OR NEW.user_id <> OLD.user_id)
+        AND NOT EXISTS (SELECT 1 FROM permissions WHERE permission = 'ADMIN' AND id <> OLD.id) THEN
+        RAISE EXCEPTION 'The site needs at least one admin.';
+    END IF;
+    RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS guard_last_site_admin ON public.permissions;
+CREATE TRIGGER guard_last_site_admin BEFORE UPDATE OR DELETE ON public.permissions
+    FOR EACH ROW EXECUTE FUNCTION public.guard_last_site_admin();
+
+-- logs staff actions; permission changes are new
+DO $$
+DECLARE def text;
+BEGIN
+    def := pg_get_functiondef('public.log_admin_table_change'::regproc);
+    def := replace(def, 'NOT public.caller_is_site_admin()', 'NOT public.caller_has_site_perm(''CLUBS'')');
+    IF position('''permissions''' IN def) = 0 THEN
+        def := replace(def, $old$    IF TG_TABLE_NAME = 'users' THEN$old$, $new$    IF TG_TABLE_NAME = 'permissions' THEN
+        INSERT INTO admin_actions (actor_id, action, target_type, target_id, details)
+        SELECT actor,
+               CASE TG_OP WHEN 'INSERT' THEN 'grant_permission' ELSE 'remove_permission' END,
+               'user', u.id,
+               jsonb_build_object('name', trim(u.first_name || ' ' || u.last_name),
+                   'permission', CASE TG_OP WHEN 'INSERT' THEN NEW.permission ELSE OLD.permission END)
+        FROM users u
+        WHERE u.id = CASE TG_OP WHEN 'INSERT' THEN NEW.user_id ELSE OLD.user_id END;
+    ELSIF TG_TABLE_NAME = 'users' THEN$new$);
+    END IF;
+    EXECUTE def;
+END $$;
+
+DROP TRIGGER IF EXISTS log_admin_permissions ON public.permissions;
+CREATE TRIGGER log_admin_permissions AFTER INSERT OR DELETE ON public.permissions
+    FOR EACH ROW EXECUTE FUNCTION public.log_admin_table_change();
+
+
+-- ============================================================
+-- Application colors
+-- ============================================================
+
+-- Each application can have a color, shown as the edge of its row so similar
+-- applications are easy to tell apart. Safe to re-run.
+
+
+ALTER TABLE public.applications ADD COLUMN IF NOT EXISTS color text;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'applications_color_check') THEN
+        ALTER TABLE public.applications ADD CONSTRAINT applications_color_check
+            CHECK (color IS NULL OR color ~ '^#[0-9a-f]{6}$');
+    END IF;
+END $$;
+
+GRANT INSERT (color), UPDATE (color) ON public.applications TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.touch_application()
+RETURNS TRIGGER
+LANGUAGE plpgsql SET search_path = public
+AS $$
+BEGIN
+    IF (NEW.slug, NEW.title, NEW.organizer, NEW.summary, NEW.description_md, NEW.form_url, NEW.form_id_param,
+        NEW.anonymity, NEW.status, NEW.opens_at, NEW.deadline, NEW.acceptance_md, NEW.rejection_md, NEW.color)
+       IS DISTINCT FROM (OLD.slug, OLD.title, OLD.organizer, OLD.summary, OLD.description_md, OLD.form_url,
+        OLD.form_id_param, OLD.anonymity, OLD.status, OLD.opens_at, OLD.deadline, OLD.acceptance_md, OLD.rejection_md,
+        OLD.color) THEN
+        NEW.updated_at := clock_timestamp();
+    ELSE
+        NEW.updated_at := OLD.updated_at;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE VIEW public.applications_public WITH (security_barrier = TRUE) AS
+SELECT a.id, a.public_id, a.slug, a.title, a.organizer, a.summary, a.description_md,
+    CASE WHEN v.form_visible THEN a.form_url END AS form_url,
+    CASE WHEN v.form_visible THEN a.form_id_param END AS form_id_param,
+    a.anonymity, a.status, a.opens_at, a.deadline, a.results_released_at,
+    a.created_at, a.updated_at, a.color
+FROM public.applications AS a
+CROSS JOIN LATERAL (SELECT public.is_apply_admin_for(a.id) AS can_manage) AS m
+CROSS JOIN LATERAL (SELECT m.can_manage OR (a.status = 'open'
+    AND (a.opens_at IS NULL OR a.opens_at <= now()) AND (a.deadline IS NULL OR a.deadline > now())) AS form_visible) AS v
+WHERE (a.status <> 'draft' AND (a.status <> 'archived' OR a.results_released_at IS NOT NULL)) OR m.can_manage;
+
+-- ============================================================
+-- Account to Anonymity ID links and personal emails
+-- ============================================================
+
+-- Links each account to its Anonymity ID per application, server-side only.
+-- Organizers and reviewers never see it; people with database access can.
+-- It lets Epsilon email students about their own updates and results, and
+-- show updates on any device without re-entering the ID. Safe to re-run.
+
+
+CREATE TABLE IF NOT EXISTS public.application_links (
+    user_id        INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    application_id INT NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+    anonymity_id   CHAR(8) NOT NULL CHECK (anonymity_id ~ '^[0-9A-F]{8}$'),
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, application_id)
+);
+CREATE INDEX IF NOT EXISTS application_links_lookup ON public.application_links (application_id, anonymity_id);
+
+-- one pending email per account, application and kind; sent rows are kept a week
+CREATE TABLE IF NOT EXISTS public.application_notifications (
+    id             SERIAL PRIMARY KEY,
+    user_id        INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    application_id INT NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+    kind           TEXT NOT NULL CHECK (kind IN ('update', 'result')),
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    sent_at        TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS application_notifications_pending
+    ON public.application_notifications (user_id, application_id, kind) WHERE sent_at IS NULL;
+
+ALTER TABLE public.application_links ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.application_notifications ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.application_links, public.application_notifications FROM PUBLIC, anon, authenticated;
+
+-- people who already viewed a result are linked with the ID they used
+INSERT INTO public.application_links (user_id, application_id, anonymity_id, created_at)
+SELECT DISTINCT ON (r.user_id, r.application_id) r.user_id, r.application_id, r.anonymity_id, r.created_at
+FROM public.application_reveals AS r
+ORDER BY r.user_id, r.application_id, r.created_at
+ON CONFLICT DO NOTHING;
+
+-- Called when the student's browser makes the ID. A new secret means a new ID.
+CREATE OR REPLACE FUNCTION public.link_my_application(p_application_id INT, p_anonymity_id TEXT)
+RETURNS VOID
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+DECLARE
+    caller_id INT := public.current_user_id();
+    normalized_id TEXT := upper(p_anonymity_id);
+BEGIN
+    IF caller_id IS NULL THEN RAISE EXCEPTION 'user not found'; END IF;
+    IF normalized_id IS NULL OR normalized_id !~ '^[0-9A-F]{8}$' THEN
+        RAISE EXCEPTION 'invalid anonymity id';
+    END IF;
+    PERFORM 1 FROM applications WHERE id = p_application_id AND status <> 'draft';
+    IF NOT FOUND THEN RAISE EXCEPTION 'application not available'; END IF;
+    INSERT INTO application_links (user_id, application_id, anonymity_id)
+    VALUES (caller_id, p_application_id, normalized_id)
+    ON CONFLICT (user_id, application_id) DO UPDATE SET anonymity_id = EXCLUDED.anonymity_id
+    WHERE application_links.anonymity_id <> EXCLUDED.anonymity_id;
+END;
+$$;
+
+-- Updates for every linked application, newest first. Counts toward the
+-- hourly status-check limit like a single check.
+CREATE OR REPLACE FUNCTION public.get_my_linked_updates()
+RETURNS TABLE(application_id INT, kind application_event_kind, title TEXT, body_md TEXT,
+    created_at TIMESTAMPTZ, is_broadcast BOOLEAN)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+DECLARE
+    caller_id INT := public.current_user_id();
+    call_count INT;
+BEGIN
+    IF caller_id IS NULL THEN RAISE EXCEPTION 'user not found'; END IF;
+    INSERT INTO application_status_checks AS c (user_id, window_start, calls)
+    VALUES (caller_id, date_trunc('hour', now()), 1)
+    ON CONFLICT (user_id) DO UPDATE
+    SET calls = CASE WHEN c.window_start = EXCLUDED.window_start THEN c.calls + 1 ELSE 1 END,
+        window_start = EXCLUDED.window_start
+    RETURNING c.calls INTO call_count;
+    IF call_count > 100 THEN RAISE EXCEPTION 'too many status checks, try again later'; END IF;
+    RETURN QUERY SELECT e.application_id, e.kind, e.title, e.body_md, e.created_at, e.anonymity_id IS NULL
+    FROM application_links AS l
+    JOIN applications AS a ON a.id = l.application_id AND a.status <> 'draft'
+    JOIN application_events AS e ON e.application_id = l.application_id
+        AND (e.anonymity_id = l.anonymity_id OR e.anonymity_id IS NULL)
+    WHERE l.user_id = caller_id
+    ORDER BY e.created_at DESC, e.id DESC;
+END;
+$$;
+
+-- This account's linked applications: whether results are out and whether it viewed one.
+CREATE OR REPLACE FUNCTION public.get_my_links()
+RETURNS TABLE(application_id INT, released BOOLEAN, viewed BOOLEAN)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public
+AS $$
+    SELECT l.application_id,
+        a.results_released_at IS NOT NULL AND a.status IN ('results_released', 'archived'),
+        EXISTS (SELECT 1 FROM application_reveals AS r
+            WHERE r.application_id = l.application_id AND r.user_id = l.user_id AND r.purpose = 'result')
+    FROM application_links AS l
+    JOIN applications AS a ON a.id = l.application_id AND a.status <> 'draft'
+    WHERE l.user_id = public.current_user_id();
+$$;
+
+CREATE OR REPLACE FUNCTION public.queue_application_notification(p_user_id INT, p_application_id INT, p_kind TEXT)
+RETURNS VOID
+LANGUAGE sql SECURITY DEFINER SET search_path = public
+AS $$
+    INSERT INTO application_notifications (user_id, application_id, kind)
+    VALUES (p_user_id, p_application_id, p_kind)
+    ON CONFLICT (user_id, application_id, kind) WHERE sent_at IS NULL DO NOTHING;
+$$;
+
+-- A message to an ID emails whoever is linked to it; a post to everyone emails
+-- everyone linked. The release post is left to the result email.
+CREATE OR REPLACE FUNCTION public.notify_application_event()
+RETURNS TRIGGER
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+BEGIN
+    IF NEW.anonymity_id IS NULL AND NEW.kind = 'review' THEN RETURN NEW; END IF;
+    PERFORM public.queue_application_notification(l.user_id, l.application_id, 'update')
+    FROM application_links AS l
+    WHERE l.application_id = NEW.application_id
+      AND (NEW.anonymity_id IS NULL OR l.anonymity_id = NEW.anonymity_id);
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS notify_application_event ON public.application_events;
+CREATE TRIGGER notify_application_event AFTER INSERT ON public.application_events
+    FOR EACH ROW EXECUTE FUNCTION public.notify_application_event();
+
+CREATE OR REPLACE FUNCTION public.notify_application_release()
+RETURNS TRIGGER
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+BEGIN
+    PERFORM public.queue_application_notification(l.user_id, l.application_id, 'result')
+    FROM application_links AS l
+    JOIN application_results AS r ON r.application_id = l.application_id AND r.anonymity_id = l.anonymity_id
+    WHERE l.application_id = NEW.id;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS notify_application_release ON public.applications;
+CREATE TRIGGER notify_application_release AFTER UPDATE OF results_released_at ON public.applications
+    FOR EACH ROW WHEN (OLD.results_released_at IS NULL AND NEW.results_released_at IS NOT NULL)
+    EXECUTE FUNCTION public.notify_application_release();
+
+-- decisions added after release
+CREATE OR REPLACE FUNCTION public.notify_late_result()
+RETURNS TRIGGER
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+BEGIN
+    PERFORM public.queue_application_notification(l.user_id, l.application_id, 'result')
+    FROM application_links AS l
+    JOIN applications AS a ON a.id = l.application_id AND a.results_released_at IS NOT NULL
+    WHERE l.application_id = NEW.application_id AND l.anonymity_id = NEW.anonymity_id;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS notify_late_result ON public.application_results;
+CREATE TRIGGER notify_late_result AFTER INSERT ON public.application_results
+    FOR EACH ROW EXECUTE FUNCTION public.notify_late_result();
+
+-- For the apply-notify function (service role): takes pending emails, oldest
+-- first, and marks them sent. The email says only which application to check.
+CREATE OR REPLACE FUNCTION public.claim_application_notifications(p_limit INT DEFAULT 200)
+RETURNS TABLE(id INT, email TEXT, first_name TEXT, kind TEXT, title TEXT, slug TEXT)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+BEGIN
+    DELETE FROM application_notifications WHERE sent_at < now() - INTERVAL '7 days';
+    RETURN QUERY
+    WITH picked AS (
+        SELECT n.id FROM application_notifications AS n
+        WHERE n.sent_at IS NULL ORDER BY n.created_at, n.id
+        LIMIT least(greatest(p_limit, 1), 500) FOR UPDATE SKIP LOCKED
+    ), sent AS (
+        UPDATE application_notifications AS n SET sent_at = now()
+        FROM picked WHERE n.id = picked.id
+        RETURNING n.id, n.user_id, n.application_id, n.kind
+    )
+    SELECT s.id, u.email::TEXT, u.first_name::TEXT, s.kind, a.title, a.slug
+    FROM sent AS s JOIN users AS u ON u.id = s.user_id JOIN applications AS a ON a.id = s.application_id
+    WHERE a.status <> 'draft';
+END;
+$$;
+
+-- puts back emails that failed to send, unless a newer one is already waiting
+CREATE OR REPLACE FUNCTION public.unclaim_application_notifications(p_ids INT[])
+RETURNS VOID
+LANGUAGE sql SECURITY DEFINER SET search_path = public
+AS $$
+    DELETE FROM application_notifications AS n
+    WHERE n.id = ANY (p_ids) AND EXISTS (SELECT 1 FROM application_notifications AS o
+        WHERE o.sent_at IS NULL AND o.user_id = n.user_id
+          AND o.application_id = n.application_id AND o.kind = n.kind);
+    UPDATE application_notifications SET sent_at = NULL WHERE id = ANY (p_ids);
+$$;
+
+REVOKE ALL ON FUNCTION public.link_my_application(integer, text), public.get_my_linked_updates(),
+    public.get_my_links() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.link_my_application(integer, text), public.get_my_linked_updates(),
+    public.get_my_links() TO authenticated;
+REVOKE ALL ON FUNCTION public.queue_application_notification(integer, integer, text),
+    public.notify_application_event(), public.notify_application_release(), public.notify_late_result(),
+    public.claim_application_notifications(integer), public.unclaim_application_notifications(integer[])
+    FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_application_notifications(integer),
+    public.unclaim_application_notifications(integer[]) TO service_role;
+
+-- ============================================================
+-- Images in club posts and announcements
+-- ============================================================
+
+-- Images in club posts and site announcements.
+-- They go in the public-files bucket (images only, 5 MB, see 057):
+--   post-images/<org id>/<file>   anyone who can post for that club
+--   announcement-images/<file>    site staff who manage announcements
+-- Names are random, so a link to one is hard to guess.
+
+DROP POLICY IF EXISTS "Allow club leaders to upload post images" ON storage.objects;
+CREATE POLICY "Allow club leaders to upload post images"
+ON storage.objects
+FOR INSERT
+TO authenticated
+WITH CHECK (
+    bucket_id = 'public-files'
+    AND (storage.foldername(name))[1] = 'post-images'
+    AND array_length(storage.foldername(name), 1) = 2
+    AND (storage.foldername(name))[2] ~ '^[0-9]+$'
+    AND (storage.foldername(name))[2]::integer IN (
+        SELECT public.caller_organizations('{ADMIN,CREATOR,ADVISOR}')
+    )
+    -- same rule as posting: approved clubs, or a site admin
+    AND (
+        (SELECT public.caller_is_site_admin())
+        OR EXISTS (
+            SELECT 1 FROM public.organizations o
+            -- objects.name, not the club's name
+            WHERE o.id::text = (storage.foldername(objects.name))[2]
+              AND o.state IN ('UNLOCKED', 'ADMIN')
+        )
+    )
+);
+
+DROP POLICY IF EXISTS "Allow announcement staff to upload images" ON storage.objects;
+CREATE POLICY "Allow announcement staff to upload images"
+ON storage.objects
+FOR INSERT
+TO authenticated
+WITH CHECK (
+    bucket_id = 'public-files'
+    AND (storage.foldername(name))[1] = 'announcement-images'
+    AND array_length(storage.foldername(name), 1) = 1
+    AND (SELECT public.caller_has_site_perm('CLUBS'))
+);
+
+-- ============================================================
+-- Club admin: activity log and analytics for CLUBS staff
+-- ============================================================
+
+-- Club staff (CLUBS) read the club half of the admin log and the analytics; site admins read everything.
+
+CREATE OR REPLACE FUNCTION public.is_club_action(action TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+IMMUTABLE
+SET search_path = ''
+AS $$
+    SELECT action = ANY (ARRAY[
+        'approve_charter', 'reject_charter', 'approve_charter_edit', 'reject_charter_edit', 'delete_charter',
+        'issue_strike', 'delete_strike',
+        'create_room', 'update_room', 'delete_room', 'grant_room', 'remove_room_grant',
+        'force_reserve', 'block_rooms', 'unblock_room',
+        'post_announcement', 'edit_announcement', 'delete_announcement', 'pin_announcement', 'unpin_announcement'
+    ]);
+$$;
+REVOKE ALL ON FUNCTION public.is_club_action(TEXT) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_club_action(TEXT) TO authenticated, service_role;
+
+DROP POLICY IF EXISTS "Site admins can read the admin log" ON public.admin_actions;
+DROP POLICY IF EXISTS "Admins read the admin log; club staff read club actions" ON public.admin_actions;
+CREATE POLICY "Admins read the admin log; club staff read club actions"
+    ON public.admin_actions FOR SELECT TO authenticated
+    USING (
+        (SELECT public.caller_is_site_admin())
+        OR ((SELECT public.caller_has_site_perm('CLUBS')) AND public.is_club_action(action))
+    );
+
+DROP FUNCTION IF EXISTS public.admin_action_filters();
+-- p_area: 'clubs' lists people from the club log, 'site' from the rest
+CREATE OR REPLACE FUNCTION public.admin_action_filters(p_area TEXT DEFAULT 'site')
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE SECURITY DEFINER
+SET search_path = 'public'
+AS $$
+DECLARE
+    clubs BOOLEAN := p_area = 'clubs';
+BEGIN
+    IF p_area NOT IN ('clubs', 'site') THEN
+        RAISE EXCEPTION 'Unknown log' USING ERRCODE = '22023';
+    END IF;
+    IF NOT (CASE WHEN clubs THEN public.caller_has_site_perm('CLUBS') ELSE public.caller_is_site_admin() END) THEN
+        RAISE EXCEPTION 'You can''t see this log' USING ERRCODE = '42501';
+    END IF;
+
+    RETURN jsonb_build_object(
+        'actors', (
+            SELECT coalesce(jsonb_agg(jsonb_build_object(
+                'id', u.id, 'name', trim(u.first_name || ' ' || u.last_name)
+            ) ORDER BY u.first_name, u.last_name), '[]')
+            FROM users u
+            WHERE u.id IN (
+                SELECT DISTINCT actor_id FROM admin_actions
+                WHERE public.is_club_action(action) = clubs
+            )
+        )
+    );
+END;
+$$;
+REVOKE ALL ON FUNCTION public.admin_action_filters(TEXT) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.admin_action_filters(TEXT) TO authenticated;
+
+-- Analytics moved to Clubs admin: CLUBS staff can read it too. Same body as 057, new check.
+CREATE OR REPLACE FUNCTION public.su_analytics(weeks integer DEFAULT 12)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    tz constant text := 'America/New_York';
+    today date := (now() AT TIME ZONE tz)::date;
+    first_week date;
+    window_start timestamptz;
+    result jsonb;
+BEGIN
+    IF NOT public.caller_has_site_perm('CLUBS') THEN
+        RAISE EXCEPTION 'Only club staff can see analytics' USING ERRCODE = '42501';
+    END IF;
+
+    weeks := least(greatest(coalesce(weeks, 12), 1), 52);
+    first_week := date_trunc('week', today)::date - (weeks - 1) * 7;
+    window_start := first_week::timestamp AT TIME ZONE tz;
+
+    WITH
+    past AS (
+        SELECT m.id, m.organization_id, m.room_id,
+               (m.start_time AT TIME ZONE tz)::date AS day
+        FROM meetings m
+        WHERE m.start_time >= window_start AND m.start_time < now()
+    ),
+    -- weekdays each room is open for booking, minus blocked days
+    open_days AS (
+        SELECT r.id AS room_id, d::date AS day
+        FROM rooms r
+        CROSS JOIN generate_series(first_week, today, interval '1 day') d
+        WHERE extract(isodow FROM d) <= 5
+          AND trim(to_char(d, 'FMDAY')) = ANY (string_to_array(r.available_days, ', '))
+          AND NOT EXISTS (
+              SELECT 1 FROM room_blocks b WHERE b.room_id = r.id AND b.blocked_on = d::date
+          )
+    ),
+    booked_open AS (
+        SELECT DISTINCT o.room_id, o.day
+        FROM open_days o
+        JOIN past p ON p.room_id = o.room_id AND p.day = o.day
+    ),
+    taken AS (
+        SELECT p.id, p.organization_id, count(a.id) AS attendees
+        FROM past p
+        JOIN attendance a ON a.meeting_id = p.id
+        GROUP BY p.id, p.organization_id
+    ),
+    roster AS (
+        SELECT organization_id, count(*) AS members
+        FROM memberships
+        WHERE active AND role <> 'ADVISOR'
+        GROUP BY organization_id
+    )
+    SELECT jsonb_build_object(
+        'generated_at', now(),
+        'weeks', weeks,
+        'since', first_week,
+        'clubs_by_state', (
+            SELECT coalesce(jsonb_agg(jsonb_build_object('state', state, 'count', n) ORDER BY n DESC), '[]')
+            FROM (SELECT state::text AS state, count(*) AS n FROM organizations GROUP BY state) s
+        ),
+        'clubs_meeting', (SELECT count(DISTINCT organization_id) FROM past),
+        'meetings_per_week', (
+            SELECT jsonb_agg(jsonb_build_object('week', w::date, 'count', coalesce(c.n, 0)) ORDER BY w)
+            FROM generate_series(first_week, date_trunc('week', today)::date, interval '7 days') w
+            LEFT JOIN (
+                SELECT date_trunc('week', m.start_time AT TIME ZONE tz)::date AS wk, count(*) AS n
+                FROM meetings m
+                WHERE m.start_time >= window_start
+                  AND m.start_time < (date_trunc('week', today)::date + 7)::timestamp AT TIME ZONE tz
+                GROUP BY 1
+            ) c ON c.wk = w::date
+        ),
+        'busiest_rooms', (
+            SELECT coalesce(jsonb_agg(x ORDER BY (x ->> 'meetings')::int DESC, x ->> 'room'), '[]')
+            FROM (
+                SELECT jsonb_build_object(
+                    'room', r.name,
+                    'meetings', count(*),
+                    'open_days', (SELECT count(*) FROM open_days o WHERE o.room_id = r.id),
+                    'booked_days', (SELECT count(*) FROM booked_open b WHERE b.room_id = r.id)
+                ) AS x
+                FROM past p JOIN rooms r ON r.id = p.room_id
+                GROUP BY r.id, r.name
+                ORDER BY count(*) DESC, r.name
+                LIMIT 10
+            ) t
+        ),
+        'room_days_open', (SELECT count(*) FROM open_days),
+        'room_days_booked', (SELECT count(*) FROM booked_open),
+        'meetings_held', (SELECT count(*) FROM past),
+        'meetings_with_attendance', (SELECT count(*) FROM taken),
+        'attendees', (SELECT coalesce(sum(attendees), 0) FROM taken),
+        'expected', (
+            SELECT coalesce(sum(greatest(coalesce(r.members, 0), t.attendees)), 0)
+            FROM taken t LEFT JOIN roster r ON r.organization_id = t.organization_id
+        )
+    ) INTO result;
+
+    RETURN result;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.su_analytics(integer) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.su_analytics(integer) TO authenticated;
+
+INSERT INTO public.schema_migrations (version, name, applied_by)
+VALUES ('067', '067_SU_APPLICATIONS.sql', current_user)
+ON CONFLICT (version) DO NOTHING;
+
+NOTIFY pgrst, 'reload schema';
 
 COMMIT;
