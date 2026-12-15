@@ -207,7 +207,7 @@ is the `results_saved_at` the caller loaded.
 
 ### Status and deadlines
 
-- Opening (from draft, closed or archived) needs a deadline that is empty or in
+- Opening (from draft or closed) needs a deadline that is empty or in
   the future, else `the deadline has already passed`. Extending or shortening
   the deadline while open is allowed.
 - Reopening a closed application also needs `viewers_read_at` to be empty,
@@ -224,12 +224,15 @@ is the `results_saved_at` the caller loaded.
   IDs have no decision`, or `write the acceptance/rejection message first`.
   After release, owners can only add decisions for IDs that have none, with
   `add_released_results(id, accepted, rejected)`.
-- Drafts can't be archived (delete them instead), and an archived application
-  can only go back to `closed`, and only if results were never released.
+- Archiving hides a listing from the student homepage and search. Direct links
+  to released results still work. Drafts cannot be archived.
+- Apply `068_UNARCHIVE_APPLICATIONS.sql` after 067 before deploying the updated
+  admin controls. Unarchiving restores `results_released` if results were
+  published or `closed` otherwise. It never reopens submissions.
 - Guard triggers also block `public_id` changes, returning to `draft`, anonymity
   changes after draft (or once viewers, events or reveals exist), clearing
-  `results_released_at`, and moving released results to any status except
-  `archived`. For API roles, only `release_application_results` can release,
+  `results_released_at`, and moving published applications outside
+  `results_released` and `archived`. For API roles, only `release_application_results` can release,
   and decision messages cannot change after release. Owner-run migrations are
   not restricted by the release guard.
 
