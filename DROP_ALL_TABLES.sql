@@ -98,8 +98,13 @@ BEGIN
 
   IF to_regclass('storage.objects') IS NOT NULL THEN
     DROP POLICY IF EXISTS "Allow verified users to upload files" ON storage.objects;
-    -- 055's; its other storage policies go with is_apply_admin()
+    -- 067's; its other storage policies go with is_apply_admin()
     DROP POLICY IF EXISTS "Enable public read access to application files" ON storage.objects;
+  END IF;
+
+  -- 067's jobs would fail every run once their functions are gone
+  IF to_regclass('cron.job') IS NOT NULL THEN
+    PERFORM cron.unschedule(jobname) FROM cron.job WHERE jobname IN ('su-apply-close', 'su-apply-purge');
   END IF;
 
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bulletin_importer') THEN

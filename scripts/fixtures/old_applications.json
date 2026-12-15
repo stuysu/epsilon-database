@@ -1,0 +1,62 @@
+[
+    {
+        "_id": { "$oid": "5f1a2b3c4d5e6f7081920aa1" },
+        "title": "Example Committee Member",
+        "url": "Example_Committee 2021!",
+        "link": "https://docs.google.com/forms/d/e/example/viewform",
+        "embed": true,
+        "type": "hybrid",
+        "color": "#123456",
+        "more": "<p>Help run <strong>example</strong> events &amp; more.</p><p style=\"color:red\">Second paragraph.</p>",
+        "deadline": { "$date": "2021-10-01T03:59:00.000Z" },
+        "createdAt": { "$date": "2021-09-01T12:00:00.000Z" },
+        "updatedAt": { "$date": { "$numberLong": "1634000000000" } },
+        "active": false,
+        "archived": false,
+        "applicants": [
+            { "userId": { "$oid": "6000000000000000000000b1" }, "anonymityId": "abcd1234", "createdAt": { "$date": "2021-10-12T00:00:00.000Z" } },
+            { "userId": { "$oid": "6000000000000000000000b1" }, "anonymityId": "ABCD9999", "createdAt": { "$date": "2021-10-13T00:00:00.000Z" } },
+            { "userId": { "$oid": "6000000000000000000000b2" }, "anonymityId": "1234ABCD", "createdAt": { "$date": "2021-10-12T05:00:00.000Z" } },
+            { "userId": { "$oid": "6000000000000000000000ff" }, "anonymityId": "FFFF0000", "createdAt": { "$date": "2021-10-12T05:00:00.000Z" } },
+            { "userId": { "$oid": "6000000000000000000000b2" }, "anonymityId": "not-an-id" }
+        ],
+        "applicantEmails": ["Viewer-One@Example.invalid", "viewer-one@example.invalid", "viewer-two@example.invalid", "bad email"],
+        "results": {
+            "acceptedIds": ["abcd1234", "B0770000"],
+            "rejectedIds": ["1234abcd", "b0770000", "zzzz"],
+            "acceptanceMessage": "<p>Welcome aboard!</p>",
+            "rejectionMessage": "<p>Thank you for applying.</p>",
+            "map": { "STALE000": "accepted", "ABCD1234": "accepted" }
+        }
+    },
+    {
+        "_id": "5F1A2B3C4D5E6F7081920AA2",
+        "title": "Another Example Role",
+        "url": "example_committee-2021",
+        "link": "http://docs.google.com/forms/d/e/upgraded/viewform",
+        "type": "anonymous",
+        "more": "",
+        "deadline": "2021-03-01T00:00:00.000Z",
+        "createdAt": "2021-02-01T00:00:00.000Z",
+        "updatedAt": "2021-03-05T00:00:00.000Z",
+        "active": false,
+        "archived": true,
+        "applicants": [],
+        "applicantEmails": ["viewer-one@example.invalid"],
+        "results": { "acceptedIds": ["00000001"], "rejectedIds": [], "acceptanceMessage": "O'Neil says hi", "rejectionMessage": "" }
+    },
+    {
+        "_id": { "$oid": "5f1a2b3c4d5e6f7081920aa3" },
+        "title": "Admin",
+        "url": "admin",
+        "link": "mailto:someone@example.invalid",
+        "type": "hybrid",
+        "deadline": { "$date": "2099-01-01T00:00:00.000Z" },
+        "active": true,
+        "archived": false
+    },
+    { "title": "No id at all", "url": "orphan" },
+    {"_id": {"$oid": "5f1a2b3c4d5e6f7081920aa4"}, "title": "[Example Caucus] Event Coordinator", "url": "event-coordinator", "type": "hybrid", "active": false, "archived": false, "more": "<h2>About &amp; duties</h2><p>Plan <em>example</em> events.</p><ul><li>One</li><li>Two <a href=\"https://example.invalid/info\">info</a></li></ul><p><img src=\"https://example.invalid/a.png\"><img src=\"https://example.invalid/b.png\"></p><iframe src=\"https://example.invalid/embed\">fallback text</iframe><script>alert('x')</script>", "createdAt": "2026-08-01T00:00:00.000Z", "updatedAt": "2026-09-01T00:00:00.000Z"},
+    {"_id": {"$oid": "5f1a2b3c4d5e6f7081920aa5"}, "title": "Recent Released Role", "url": "recent-released", "type": "anonymous", "active": false, "archived": false, "more": "<p>Recent</p>", "createdAt": "2026-08-01T00:00:00.000Z", "updatedAt": "2026-10-01T00:00:00.000Z", "results": {"acceptedIds": ["0000000A"], "rejectedIds": [], "acceptanceMessage": "<p>Yes <strong>you</strong></p>", "rejectionMessage": ""}},
+    {"_id": {"$oid": "5f1a2b3c4d5e6f7081920aa6"}, "title": "Old Unreleased Role", "url": "old-unreleased", "type": "anonymous", "active": false, "archived": false, "more": "", "createdAt": "2020-01-01T00:00:00.000Z", "updatedAt": "2020-02-01T00:00:00.000Z"}
+]
