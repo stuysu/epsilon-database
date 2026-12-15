@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -71,22 +72,95 @@ function decode(value) {
         return ENTITIES[name.toLowerCase()] ?? whole;
     });
 }
-const escapeMarkdown = (value) => value.replace(/[\\`*_[\]<]/g, '\\$&');
-const DROPPED = { img: 'images', iframe: 'embeds', video: 'embeds', audio: 'embeds', embed: 'embeds', object: 'embeds' };
-const SKIPPED = new Set(['script', 'style', 'iframe', 'video', 'audio', 'object', 'noscript']);
-const BLOCKS = new Set(['p', 'div', 'section', 'article', 'table', 'tr', 'ul', 'ol', 'blockquote', 'pre', 'hr']);
+const escapeMarkdown = (value) => value.replace(/[\\`*_[\]<~]/g, '\\$&');
+const VOID = new Set(['br', 'img', 'hr', 'input', 'meta', 'link', 'wbr', 'col', 'source', 'param', 'area', 'embed']);
+const EMBEDS = new Set(['iframe', 'video', 'audio', 'object', 'embed']);
+const SKIPPED = new Set(['script', 'style', 'noscript', 'iframe', 'video', 'audio', 'object', 'template']);
+const BLOCKS = new Set(['p', 'div', 'section', 'article', 'header', 'footer', 'figure', 'figcaption', 'center']);
+const ALIGNS = new Set(['center', 'right', 'justify']);
 
-// Old TinyMCE HTML to Markdown. Small on purpose: anything it can't express is
-// dropped and counted so the caller can warn.
-export function htmlToMarkdown(html) {
+function attr(attrs, name) {
+    const match = new RegExp(`\\b${name}\\s*=\\s*("([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i').exec(attrs ?? '');
+    return match ? decode(match[2] ?? match[3] ?? match[4] ?? '').trim() : '';
+}
+
+function styles(attrs) {
+    const out = {};
+    for (const rule of attr(attrs, 'style').split(';')) {
+        const at = rule.indexOf(':');
+        if (at > 0) out[rule.slice(0, at).trim().toLowerCase()] = rule.slice(at + 1).trim().toLowerCase();
+    }
+    return out;
+}
+
+// #rgb, #rrggbb or rgb(r, g, b) as #rrggbb
+export function hexColor(value) {
+    const raw = text(value).trim().toLowerCase().replace(/\s*!important$/, '');
+    if (/^#[0-9a-f]{6}$/.test(raw)) return raw;
+    if (/^#[0-9a-f]{3}$/.test(raw)) return `#${[...raw.slice(1)].map((c) => c + c).join('')}`;
+    const rgb = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*(?:,\s*(?:1|1\.0+)\s*)?\)$/.exec(raw);
+    if (rgb && rgb.slice(1, 4).every((n) => Number(n) <= 255)) {
+        return `#${rgb.slice(1, 4).map((n) => Number(n).toString(16).padStart(2, '0')).join('')}`;
+    }
+    return null;
+}
+
+// an embedded YouTube or Vimeo player as a plain link, which the new pages play
+export function videoLink(src) {
+    const url = text(src).trim().replace(/^\/\//, 'https://');
+    const youtube = /^https?:\/\/(?:www\.)?(?:youtube(?:-nocookie)?\.com\/embed\/|youtu\.be\/)([\w-]{6,})/i.exec(url);
+    if (youtube) return `https://www.youtube.com/watch?v=${youtube[1]}`;
+    const vimeo = /^https?:\/\/(?:player\.)?vimeo\.com\/(?:video\/)?(\d+)/i.exec(url);
+    return vimeo ? `https://vimeo.com/${vimeo[1]}` : null;
+}
+
+const cell = (value) => value.replace(/\s*\n+\s*/g, ' ').replace(/\|/g, '\\|').trim();
+function gfmTable(rows) {
+    const width = Math.max(0, ...rows.map((row) => row.length));
+    if (!width) return '';
+    const line = (row) => `| ${Array.from({ length: width }, (_, i) => row[i] ?? '').join(' | ')} |`;
+    return `\n\n${[line(rows[0]), line(rows[0].map(() => '---').concat(Array(width - rows[0].length).fill('---'))), ...rows.slice(1).map(line)].join('\n')}\n\n`;
+}
+
+// Old TinyMCE HTML to the Markdown the new editor writes: bold, italics,
+// underline, strikethrough, colors, alignment, lists, quotes, tables, links,
+// video links and (with `image`) images. Anything else is dropped and counted.
+export function htmlToMarkdown(html, { image } = {}) {
     const dropped = { images: 0, embeds: 0 };
     const out = [''];
+    const stack = [];
     const lists = [];
-    const links = [];
     let skipping = null;
     let pre = 0;
+    let aligned = 0;
     const push = (value) => { out[out.length - 1] += value; };
-    const block = () => { push('\n\n'); };
+    // an element whose content is rewritten once it closes
+    const capture = (name, wrap, extra = {}) => { out.push(''); stack.push({ name, wrap, ...extra }); };
+    const close = (entry) => {
+        if (entry.wrap) {
+            const inner = out.pop();
+            push(entry.wrap(inner));
+        } else push(entry.post ?? '');
+        if (entry.aligned) aligned -= 1;
+        if (entry.list) lists.pop();
+    };
+    // ** and friends can't touch spaces, so spaces move outside
+    const around = (open, end = open) => (inner) => {
+        const body = inner.trim();
+        if (!body) return inner.replace(/\S/g, '');
+        return `${/^\s/.test(inner) ? ' ' : ''}${open}${body}${end}${/\s$/.test(inner) ? ' ' : ''}`;
+    };
+    const alignment = (attrs) => {
+        const value = (styles(attrs)['text-align'] || attr(attrs, 'align')).toLowerCase();
+        return ALIGNS.has(value) && aligned === 0 ? value : null;
+    };
+    const blockOpen = (name, attrs, prefix = '') => {
+        const align = alignment(attrs);
+        if (align) aligned += 1;
+        push(`${align ? `\n\n<div style="text-align: ${align}">` : ''}\n\n${prefix}`);
+        stack.push({ name, post: `\n\n${align ? '</div>\n\n' : ''}`, aligned: Boolean(align) });
+    };
+
     for (const [token, closing, rawName, attrs] of text(html).matchAll(/<(\/?)([a-z][a-z0-9]*)\b([^>]*)>|<!--[\s\S]*?-->|[^<]+|</gi)) {
         if (token.startsWith('<!--')) continue;
         const name = rawName?.toLowerCase();
@@ -99,66 +173,103 @@ export function htmlToMarkdown(html) {
             push(pre ? value : escapeMarkdown(value.replace(/\s+/g, ' ')));
             continue;
         }
-        if (DROPPED[name] && !closing) dropped[DROPPED[name]] += 1;
-        if (SKIPPED.has(name) && !closing && !/\/\s*$/.test(attrs)) {
-            skipping = name;
+        if (closing) {
+            if (name === 'pre') {
+                pre = Math.max(0, pre - 1);
+                push('\n```\n\n');
+                continue;
+            }
+            const at = stack.findLastIndex((entry) => entry.name === name);
+            if (at === -1) continue;
+            while (stack.length > at) close(stack.pop());
             continue;
         }
+        const selfClosing = /\/\s*$/.test(attrs);
+        if (EMBEDS.has(name)) {
+            const link = videoLink(attr(attrs, 'src'));
+            if (link) push(`\n\n${link}\n\n`);
+            else dropped.embeds += 1;
+            if (SKIPPED.has(name) && !selfClosing) skipping = name;
+            continue;
+        }
+        if (SKIPPED.has(name)) {
+            if (!selfClosing) skipping = name;
+            continue;
+        }
+        const css = styles(attrs);
         if (/^h[1-6]$/.test(name)) {
-            block();
-            if (!closing) push(`${'#'.repeat(Number(name[1]))} `);
+            blockOpen(name, attrs, `${'#'.repeat(Number(name[1]))} `);
+        } else if (BLOCKS.has(name)) {
+            blockOpen(name, name === 'center' ? 'align="center"' : attrs);
         } else if (name === 'br') {
             push('  \n');
+        } else if (name === 'hr') {
+            push('\n\n---\n\n');
+        } else if (name === 'img') {
+            const src = attr(attrs, 'src');
+            const url = image ? image(src) : null;
+            if (url) push(`![${escapeMarkdown(attr(attrs, 'alt').replace(/\s+/g, ' '))}](${url})`);
+            else dropped.images += 1;
         } else if (name === 'strong' || name === 'b') {
-            push('**');
+            capture(name, around('**'));
         } else if (name === 'em' || name === 'i') {
-            push('_');
-        } else if (name === 'code' && !pre) {
-            push('`');
-        } else if (name === 'a') {
-            if (!closing) {
-                const href = /\bhref\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
-                const url = decode(href?.[2] ?? href?.[3] ?? href?.[4] ?? '').trim();
-                links.push(/^(https?:|mailto:)/i.test(url) ? url : null);
-                out.push('');
-            } else if (links.length) {
-                const url = links.pop();
-                const label = out.pop().trim();
-                push(url ? `[${label || escapeMarkdown(url)}](${url.replace(/[()\s]/g, encodeURIComponent)})` : label);
+            capture(name, around('_'));
+        } else if (name === 'u' || name === 'ins') {
+            capture(name, around('<u>', '</u>'));
+        } else if (name === 's' || name === 'strike' || name === 'del') {
+            capture(name, around('~~'));
+        } else if (name === 'span' || name === 'font' || name === 'mark') {
+            const wraps = [];
+            const fg = hexColor(css.color || attr(attrs, 'color'));
+            const bg = hexColor(css['background-color'] || (name === 'mark' ? '#fcb900' : ''));
+            if (fg || bg) {
+                const style = [fg && `color: ${fg}`, bg && `background-color: ${bg}`].filter(Boolean).join('; ');
+                wraps.push(around(`<span style="${style};">`, '</span>'));
             }
+            if (/underline/.test(css['text-decoration'] ?? '')) wraps.push(around('<u>', '</u>'));
+            if (/line-through/.test(css['text-decoration'] ?? '')) wraps.push(around('~~'));
+            if (/^(bold|[6-9]00)$/.test(css['font-weight'] ?? '')) wraps.push(around('**'));
+            if (css['font-style'] === 'italic') wraps.push(around('_'));
+            capture(name, (inner) => wraps.reduce((value, wrap) => wrap(value), inner));
+        } else if (name === 'code' && !pre) {
+            capture(name, around('`'));
+        } else if (name === 'a') {
+            const url = attr(attrs, 'href');
+            const safe = /^(https?:|mailto:)/i.test(url) ? url : null;
+            capture(name, (inner) => {
+                const label = inner.trim();
+                if (!safe) return label;
+                // a bare video link stays bare, so it becomes a player
+                if (videoLink(safe) && (!label || label === escapeMarkdown(safe))) return `\n\n${videoLink(safe)}\n\n`;
+                return `[${label || escapeMarkdown(safe)}](${safe.replace(/[()\s]/g, encodeURIComponent)})`;
+            });
         } else if (name === 'ul' || name === 'ol') {
-            if (closing) lists.pop();
-            else lists.push(name);
-            block();
-        } else if (name === 'li' && !closing) {
+            lists.push(name);
+            push('\n\n');
+            stack.push({ name, post: '\n\n', list: true });
+        } else if (name === 'li') {
             push(`\n${'  '.repeat(Math.max(0, lists.length - 1))}${lists.at(-1) === 'ol' ? '1.' : '-'} `);
         } else if (name === 'blockquote') {
-            if (!closing) out.push('');
-            else if (out.length > 1) {
-                const quoted = out.pop().trim().split('\n').map((line) => `> ${line}`.trimEnd()).join('\n');
-                block();
-                push(quoted);
-            }
-            block();
+            capture(name, (inner) => `\n\n${inner.trim().split('\n').map((line) => `> ${line}`.trimEnd()).join('\n')}\n\n`);
         } else if (name === 'pre') {
-            pre += closing ? -1 : 1;
-            block();
-            push('```');
-            if (!closing) push('\n');
-            block();
-        } else if (name === 'hr') {
-            block();
-            push('---');
-            block();
-        } else if (BLOCKS.has(name) || name === 'td' || name === 'th') {
-            if (name === 'td' || name === 'th') push(' ');
-            else block();
+            pre += 1;
+            push('\n\n```\n');
+        } else if (name === 'table') {
+            const rows = [];
+            capture(name, () => gfmTable(rows), { rows });
+        } else if (name === 'tr') {
+            stack.findLast((entry) => entry.name === 'table')?.rows.push([]);
+        } else if (name === 'td' || name === 'th') {
+            const table = stack.findLast((entry) => entry.name === 'table');
+            capture(name, (inner) => {
+                if (!table) return ` ${inner} `;
+                if (!table.rows.length) table.rows.push([]);
+                table.rows.at(-1).push(cell(inner));
+                return '';
+            });
         }
     }
-    while (out.length > 1) {
-        const inner = out.pop();
-        push(inner);
-    }
+    while (stack.length) close(stack.pop());
     const markdown = out[0]
         .split('\n').map((line) => line.replace(/[ \t]+$/, (trailing) => (trailing === '  ' ? trailing : ''))).join('\n')
         .replace(/^[ \t]+(?=\S)(?![-0-9])/gm, '')
@@ -168,11 +279,8 @@ export function htmlToMarkdown(html) {
     return { markdown, dropped };
 }
 
-// the old site's picker gave #rrggbb; anything else is left out
-export const color = (value) => {
-    const hex = text(value).trim().toLowerCase();
-    return /^#[0-9a-f]{6}$/.test(hex) ? hex : null;
-};
+// the old site's picker gave hex colors; anything else is left out
+export const color = (value) => hexColor(value);
 
 // "[Some Caucus] Role" becomes organizer "Some Caucus" and title "Role".
 export function splitOrganizer(title) {
@@ -197,9 +305,31 @@ function status(app, hasResults, now, warn) {
     return { status: older(changed) ? 'archived' : 'closed', released: null };
 }
 
-export function generateMigrationSql(applications, users, { now = Date.now() } = {}) {
+// Old images can't stay where they are (the new pages only show the apply
+// bucket), so each gets a bucket path and goes in the manifest to upload.
+const IMAGE_EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
+export function imagePath(src) {
+    const source = text(src).trim().replace(/^\/\//, 'https://');
+    const data = /^data:(image\/[a-z+.-]+);base64,/i.exec(source);
+    if (!data && !/^https?:\/\/[^\s"'<>]+$/i.test(source)) return null;
+    const ext = data
+        ? IMAGE_EXT[data[1].toLowerCase()] ?? 'img'
+        : (/\.(png|jpe?g|webp|gif)(?:[?#]|$)/i.exec(source)?.[1].toLowerCase().replace('jpeg', 'jpg') ?? 'img');
+    const hash = createHash('sha256').update(source).digest('hex').slice(0, 24);
+    return { source, path: `migrated/${hash}.${ext}` };
+}
+
+export function generateMigrationSql(applications, users, { now = Date.now(), imageBase = null } = {}) {
     if (!Array.isArray(applications) || !Array.isArray(users)) throw new Error('Both inputs must be JSON arrays.');
     const warnings = [];
+    const images = new Map();
+    const bucket = imageBase ? `${imageBase.replace(/\/+$/, '')}/storage/v1/object/public/apply/` : null;
+    const image = bucket ? (src) => {
+        const found = imagePath(src);
+        if (!found) return null;
+        images.set(found.path, found.source);
+        return bucket + found.path;
+    } : undefined;
     const emailByUser = new Map();
     for (const user of users) {
         const id = objectId(user?._id);
@@ -265,7 +395,7 @@ export function generateMigrationSql(applications, users, { now = Date.now() } =
 
         const dropped = { images: 0, embeds: 0 };
         const markdown = (html) => {
-            const converted = htmlToMarkdown(html);
+            const converted = htmlToMarkdown(html, { image });
             dropped.images += converted.dropped.images;
             dropped.embeds += converted.dropped.embeds;
             return converted.markdown;
@@ -274,7 +404,7 @@ export function generateMigrationSql(applications, users, { now = Date.now() } =
         const acceptance = markdown(results.acceptanceMessage);
         const rejection = markdown(results.rejectionMessage);
         if (dropped.images || dropped.embeds) {
-            warn(`had ${dropped.images} image(s) and ${dropped.embeds} embed(s) that Markdown can't keep; they were dropped`);
+            warn(`had ${dropped.images} image(s) and ${dropped.embeds} embed(s) that couldn't be kept; they were dropped`);
         }
 
         blocks.push(`-- ${id}
@@ -364,7 +494,8 @@ ON CONFLICT DO NOTHING;`);
         `SELECT public_id, slug FROM public.applications WHERE public_id IN (${ids.map(sql).join(', ') || 'NULL'}) ORDER BY slug;`,
         '',
     ].join('\n\n');
-    return { sql: output, counts, warnings, organizers };
+    counts.images = images.size;
+    return { sql: output, counts, warnings, organizers, images: [...images].map(([path, source]) => ({ path, source })) };
 }
 
 async function readJson(path, label) {
@@ -374,19 +505,32 @@ async function readJson(path, label) {
 }
 
 export async function main(args) {
-    const [applicationsPath, usersPath, output, ...extra] = args;
+    const rest = [...args];
+    let imageBase = null;
+    const flag = rest.indexOf('--images');
+    if (flag !== -1) {
+        imageBase = rest.splice(flag, 2)[1];
+        if (!/^(https:\/\/[^\s/]+|http:\/\/(localhost|127\.0\.0\.1)(:\d+)?)\/?$/.test(imageBase ?? '')) throw new Error('--images takes the site\'s Supabase URL, like https://base.example.org');
+    }
+    const [applicationsPath, usersPath, output, ...extra] = rest;
     if (!applicationsPath || !usersPath || !output || extra.length) {
-        throw new Error('Usage: node scripts/migrate_old_applications.mjs APPLICATIONS.json USERS.json OUTPUT.sql');
+        throw new Error('Usage: node scripts/migrate_old_applications.mjs APPLICATIONS.json USERS.json OUTPUT.sql [--images SUPABASE_URL]');
     }
     if ([applicationsPath, usersPath].some((path) => resolve(path) === resolve(output))) throw new Error('Input and output paths must differ.');
-    const { sql: text, counts, warnings, organizers } = generateMigrationSql(
+    const { sql: text, counts, warnings, organizers, images } = generateMigrationSql(
         await readJson(applicationsPath, 'applications'),
         await readJson(usersPath, 'users'),
+        { imageBase },
     );
-    try { await writeFile(output, text, { flag: 'wx', mode: 0o600 }); }
-    catch { throw new Error('Unable to create output. Choose a new output path; existing files are never overwritten.'); }
+    const manifest = `${output}.images.json`;
+    try {
+        await writeFile(output, text, { flag: 'wx', mode: 0o600 });
+        if (images.length) await writeFile(manifest, JSON.stringify(images, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    } catch { throw new Error('Unable to create output. Choose a new output path; existing files are never overwritten.'); }
     process.stdout.write(
         `Wrote ${counts.applications} applications, ${counts.results} results, ${counts.reveals} reveals and ${counts.viewers} viewer emails. No database connection was made.\n`
+        + (images.length ? `Upload ${images.length} image(s) listed in ${manifest} with scripts/upload_migrated_images.mjs before running the SQL.\n` : '')
+        + (imageBase ? '' : 'Images were dropped; pass --images SUPABASE_URL to keep them.\n')
         + warnings.map((warning) => `Warning: ${warning}\n`).join('')
         + (organizers.length ? `Organizer review (from bracketed titles):\n${organizers.map((line) => `  ${line.slice(3)}\n`).join('')}` : ''),
     );

@@ -3,7 +3,7 @@ import { readFile, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { color, generateMigrationSql, htmlToMarkdown, main, plainSummary, slugify, splitOrganizer } from './migrate_old_applications.mjs';
+import { color, generateMigrationSql, htmlToMarkdown, imagePath, main, plainSummary, slugify, splitOrganizer, videoLink } from './migrate_old_applications.mjs';
 
 const applicationsPath = new URL('./fixtures/old_applications.json', import.meta.url);
 const usersPath = new URL('./fixtures/old_users.json', import.meta.url);
@@ -90,10 +90,58 @@ test('recent released results stay released; older ones are archived', async () 
     assert.match(insertFor(sql, '5f1a2b3c4d5e6f7081920aa2'), /'full', 'archived',[\s\S]*'2021-03-05T00:00:00.000Z'/);
 });
 
-test('colors keep only #rrggbb', () => {
+test('colors become #rrggbb or are left out', () => {
     assert.equal(color('#0693E3'), '#0693e3');
+    assert.equal(color('#abc'), '#aabbcc');
+    assert.equal(color('rgb(6, 147, 227)'), '#0693e3');
+    assert.equal(color('rgb(300, 0, 0)'), null);
     assert.equal(color('red'), null);
     assert.equal(color(undefined), null);
+});
+
+test('formatting the new editor supports carries over', () => {
+    const md = (html) => htmlToMarkdown(html).markdown;
+    assert.equal(md('<p>a <span style="color: #e03e2d;">red</span> and <span style="background-color: rgb(252, 185, 0);">lit</span></p>'),
+        'a <span style="color: #e03e2d;">red</span> and <span style="background-color: #fcb900;">lit</span>');
+    assert.equal(md('<p><u>under</u> <span style="text-decoration: underline;">line</span> <s>gone</s> <strike>old</strike></p>'),
+        '<u>under</u> <u>line</u> ~~gone~~ ~~old~~');
+    assert.equal(md('<p>x<strong> bold </strong>y<em></em></p>'), 'x **bold** y');
+    assert.equal(md('<p style="text-align: center;">Hi <strong>there</strong></p><h2 style="text-align:center">Title</h2>'),
+        '<div style="text-align: center">\n\nHi **there**\n\n</div>\n\n<div style="text-align: center">\n\n## Title\n\n</div>');
+    assert.equal(md('<div style="text-align: right"><p>outer</p><p style="text-align:center">inner</p></div>'),
+        '<div style="text-align: right">\n\nouter\n\ninner\n\n</div>', 'alignment never nests');
+    assert.equal(md('<table><tbody><tr><td>Day</td><td>Room</td></tr><tr><td>Mon</td><td>a|b<br>c</td></tr></tbody></table>'),
+        '| Day | Room |\n| --- | --- |\n| Mon | a\\|b c |');
+    assert.equal(md('<p>~tilde~</p>'), '\\~tilde\\~');
+});
+
+test('YouTube and Vimeo embeds become links the new pages play', () => {
+    assert.equal(videoLink('//www.youtube.com/embed/dQw4w9WgXcQ?rel=0'), 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    assert.equal(videoLink('https://player.vimeo.com/video/123456'), 'https://vimeo.com/123456');
+    assert.equal(videoLink('https://evil.example/embed/x'), null);
+    const { markdown, dropped } = htmlToMarkdown('<p>Watch:</p><p><iframe src="https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ" width="560">no</iframe></p><iframe src="https://example.invalid/x"></iframe>');
+    assert.equal(markdown, 'Watch:\n\nhttps://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    assert.deepEqual(dropped, { images: 0, embeds: 1 });
+});
+
+test('images move to the apply bucket when a base URL is given', async () => {
+    const found = imagePath('https://example.invalid/a.png?x=1');
+    assert.match(found.path, /^migrated\/[0-9a-f]{24}\.png$/);
+    assert.equal(imagePath('//example.invalid/b.JPEG').path.endsWith('.jpg'), true);
+    assert.equal(imagePath('data:image/webp;base64,AAAA').path.endsWith('.webp'), true);
+    assert.equal(imagePath('javascript:alert(1)'), null);
+    assert.equal(imagePath('/relative.png'), null);
+    const apps = JSON.parse(await readFile(applicationsPath, 'utf8'));
+    const users = JSON.parse(await readFile(usersPath, 'utf8'));
+    const { sql, images, counts, warnings } = generateMigrationSql(apps, users, { now: NOW, imageBase: 'https://base.example.org/' });
+    assert.equal(images.length, 2);
+    assert.equal(counts.images, 2);
+    const insert = insertFor(sql, '5f1a2b3c4d5e6f7081920aa4');
+    for (const { path, source } of images) {
+        assert.ok(insert.includes(`![](https://base.example.org/storage/v1/object/public/apply/${path})`));
+        assert.ok(source.startsWith('https://example.invalid/'));
+    }
+    assert.ok(warnings.some((w) => w.includes('5f1a2b3c4d5e6f7081920aa4 had 0 image(s) and 1 embed(s)')));
 });
 
 test('organizers come from bracketed title prefixes and are listed for review', async () => {

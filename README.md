@@ -452,9 +452,20 @@ Export the old Mongo data as JSON arrays (`mongoexport --jsonArray`), one file f
 `applications` and one for `users` (only `_id` and `email` are read). Then:
 
 ```bash
-node scripts/migrate_old_applications.mjs /private/path/applications.json /private/path/users.json /private/path/old-applications.sql
-node --test scripts/migrate_old_applications.test.mjs
+node scripts/migrate_old_applications.mjs /private/path/applications.json /private/path/users.json /private/path/old-applications.sql --images https://base.stuysu.org
+node --test scripts/migrate_old_applications.test.mjs scripts/upload_migrated_images.test.mjs
 ```
+
+With `--images`, old images are pointed at `apply/migrated/` in that site's
+bucket and listed in `old-applications.sql.images.json`. Copy them over before
+running the SQL (safe to rerun; PNG, JPEG and WebP up to 5 MB, the rest are
+listed so they can be fixed by hand in the editor):
+
+```bash
+SUPABASE_URL=https://base.stuysu.org SUPABASE_SERVICE_ROLE_KEY=... node scripts/upload_migrated_images.mjs /private/path/old-applications.sql.images.json
+```
+
+Without `--images`, images are dropped with a warning.
 
 Like the Drive import, it never connects to a database, never overwrites files
 and writes mode 0600. Emails with control characters are skipped, and control
@@ -466,9 +477,12 @@ safe to rerun. How old data maps:
   clash). The header lists old URL to planned path for the redirect, and the
   final query prints the real slugs.
 - `type` anonymous/hybrid becomes full/hybrid. `more` and the decision messages
-  (old TinyMCE HTML) are converted to Markdown by a small built-in converter.
-  Images, iframes and other embeds are dropped with a per-application warning;
-  scripts and styles are removed. The summary is the plain text.
+  (old TinyMCE HTML) become the Markdown the new editor writes, keeping bold,
+  italics, underline, strikethrough, text and highlight colors, alignment,
+  headings, lists, quotes, tables, links and images. YouTube and Vimeo embeds
+  become links that play on the page. Other embeds are dropped with a
+  per-application warning; scripts and styles are removed. The summary is the
+  plain text.
 - A bracketed title prefix such as `[Some Caucus] Role` becomes the organizer
   (`Some Caucus`) and the title (`Role`). These are listed in the SQL header and
   printed as a review list; other titles get `Student Union`.
@@ -482,5 +496,6 @@ safe to rerun. How old data maps:
 - Each student's first result reveal is kept, matched to Epsilon users by email.
   Status checks are never migrated.
   `applicantEmails` become viewers for hybrid applications only.
-- `color`, `embed` and FAQs are not carried over. Rows that can't be matched are
+- `color` carries over as `#rrggbb` (from hex or `rgb()`). `embed` and FAQs are
+  not carried over. Rows that can't be matched are
   skipped and reported as warnings, without personal data.
