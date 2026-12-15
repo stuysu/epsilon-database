@@ -1508,7 +1508,10 @@ CREATE TABLE IF NOT EXISTS public.application_notifications (
     application_id INT NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
     kind           TEXT NOT NULL CHECK (kind IN ('update', 'result')),
     created_at     TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    sent_at        TIMESTAMPTZ
+    sent_at        TIMESTAMPTZ,
+    claim_id       UUID,
+    claimed_at     TIMESTAMPTZ,
+    updated_during_send BOOLEAN NOT NULL DEFAULT FALSE
 );
 CREATE UNIQUE INDEX IF NOT EXISTS application_notifications_pending
     ON public.application_notifications (user_id, application_id, kind) WHERE sent_at IS NULL;
@@ -1595,7 +1598,8 @@ LANGUAGE sql SECURITY DEFINER SET search_path = public
 AS $$
     INSERT INTO application_notifications (user_id, application_id, kind)
     VALUES (p_user_id, p_application_id, p_kind)
-    ON CONFLICT (user_id, application_id, kind) WHERE sent_at IS NULL DO NOTHING;
+    ON CONFLICT (user_id, application_id, kind) WHERE sent_at IS NULL
+    DO UPDATE SET updated_during_send = TRUE WHERE application_notifications.claim_id IS NOT NULL;
 $$;
 
 -- A message to an ID emails whoever is linked to it; a post to everyone emails
@@ -1651,40 +1655,42 @@ DROP TRIGGER IF EXISTS notify_late_result ON public.application_results;
 CREATE TRIGGER notify_late_result AFTER INSERT ON public.application_results
     FOR EACH ROW EXECUTE FUNCTION public.notify_late_result();
 
--- For the apply-notify function (service role): takes pending emails, oldest
--- first, and marks them sent. The email says only which application to check.
-CREATE OR REPLACE FUNCTION public.claim_application_notifications(p_limit INT DEFAULT 200)
+-- A crashed sender leaves a lease that another worker can take over.
+CREATE OR REPLACE FUNCTION public.claim_application_notifications(p_claim UUID, p_limit INT)
 RETURNS TABLE(id INT, email TEXT, first_name TEXT, kind TEXT, title TEXT, slug TEXT)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
 AS $$
 BEGIN
+    IF p_claim IS NULL THEN RAISE EXCEPTION 'missing claim'; END IF;
     DELETE FROM application_notifications WHERE sent_at < now() - INTERVAL '7 days';
     RETURN QUERY
     WITH picked AS (
         SELECT n.id FROM application_notifications AS n
-        WHERE n.sent_at IS NULL ORDER BY n.created_at, n.id
-        LIMIT least(greatest(p_limit, 1), 500) FOR UPDATE SKIP LOCKED
-    ), sent AS (
-        UPDATE application_notifications AS n SET sent_at = now()
+        JOIN applications AS a ON a.id = n.application_id
+        WHERE n.sent_at IS NULL AND a.status <> 'draft'
+          AND (n.claim_id IS NULL OR n.claimed_at < now() - INTERVAL '10 minutes')
+        ORDER BY coalesce(n.claimed_at, n.created_at), n.id
+        LIMIT least(greatest(p_limit, 1), 500) FOR UPDATE OF n SKIP LOCKED
+    ), claimed AS (
+        UPDATE application_notifications AS n
+        SET claim_id = p_claim, claimed_at = now(), updated_during_send = FALSE
         FROM picked WHERE n.id = picked.id
         RETURNING n.id, n.user_id, n.application_id, n.kind
     )
-    SELECT s.id, u.email::TEXT, u.first_name::TEXT, s.kind, a.title, a.slug
-    FROM sent AS s JOIN users AS u ON u.id = s.user_id JOIN applications AS a ON a.id = s.application_id
-    WHERE a.status <> 'draft';
+    SELECT c.id, u.email::TEXT, u.first_name::TEXT, c.kind, a.title, a.slug
+    FROM claimed AS c JOIN users AS u ON u.id = c.user_id JOIN applications AS a ON a.id = c.application_id;
 END;
 $$;
 
--- puts back emails that failed to send, unless a newer one is already waiting
-CREATE OR REPLACE FUNCTION public.unclaim_application_notifications(p_ids INT[])
+-- New updates that arrived while sending still need an email.
+CREATE OR REPLACE FUNCTION public.finish_application_notifications(p_claim UUID, p_sent INT[])
 RETURNS VOID
 LANGUAGE sql SECURITY DEFINER SET search_path = public
 AS $$
-    DELETE FROM application_notifications AS n
-    WHERE n.id = ANY (p_ids) AND EXISTS (SELECT 1 FROM application_notifications AS o
-        WHERE o.sent_at IS NULL AND o.user_id = n.user_id
-          AND o.application_id = n.application_id AND o.kind = n.kind);
-    UPDATE application_notifications SET sent_at = NULL WHERE id = ANY (p_ids);
+    UPDATE application_notifications
+    SET sent_at = CASE WHEN id = ANY(p_sent) AND NOT updated_during_send THEN now() END,
+        claim_id = NULL, updated_during_send = FALSE
+    WHERE claim_id = p_claim;
 $$;
 
 REVOKE ALL ON FUNCTION public.link_my_application(integer, text), public.get_my_linked_updates(),
@@ -1693,10 +1699,10 @@ GRANT EXECUTE ON FUNCTION public.link_my_application(integer, text), public.get_
     public.get_my_links() TO authenticated;
 REVOKE ALL ON FUNCTION public.queue_application_notification(integer, integer, text),
     public.notify_application_event(), public.notify_application_release(), public.notify_late_result(),
-    public.claim_application_notifications(integer), public.unclaim_application_notifications(integer[])
+    public.claim_application_notifications(uuid, integer), public.finish_application_notifications(uuid, integer[])
     FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.claim_application_notifications(integer),
-    public.unclaim_application_notifications(integer[]) TO service_role;
+GRANT EXECUTE ON FUNCTION public.claim_application_notifications(uuid, integer),
+    public.finish_application_notifications(uuid, integer[]) TO service_role;
 
 -- ============================================================
 -- Images in club posts and announcements

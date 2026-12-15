@@ -490,6 +490,12 @@ ON CONFLICT DO NOTHING;`);
         'BEGIN;',
         'CREATE TEMP TABLE migrated_new (public_id TEXT PRIMARY KEY) ON COMMIT DROP;',
         ...blocks,
+        `INSERT INTO public.application_links (user_id, application_id, anonymity_id, created_at)
+SELECT r.user_id, r.application_id, r.anonymity_id, r.created_at
+FROM public.application_reveals AS r
+JOIN public.applications AS a ON a.id = r.application_id
+WHERE r.purpose = 'result' AND a.public_id IN (SELECT public_id FROM migrated_new)
+ON CONFLICT DO NOTHING;`,
         'COMMIT;',
         `SELECT public_id, slug FROM public.applications WHERE public_id IN (${ids.map(sql).join(', ') || 'NULL'}) ORDER BY slug;`,
         '',

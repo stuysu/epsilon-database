@@ -46,7 +46,7 @@ SELECT link_my_application(current_setting('test.app')::INT, 'abcdef12');
 SELECT pg_temp.expect_error(format('SELECT link_my_application(%s, ''nothex!!'')', current_setting('test.app')), 'invalid anonymity id');
 SELECT pg_temp.expect_error('SELECT count(*) FROM application_links', 'permission denied');
 SELECT pg_temp.expect_error('SELECT count(*) FROM application_notifications', 'permission denied');
-SELECT pg_temp.expect_error('SELECT * FROM claim_application_notifications(10)', 'permission denied');
+SELECT pg_temp.expect_error('SELECT * FROM claim_application_notifications(gen_random_uuid(), 10)', 'permission denied');
 SELECT pg_temp.as_user('link-two@example.invalid');
 SELECT link_my_application(current_setting('test.app')::INT, '0000AAAA');
 RESET ROLE;
@@ -80,16 +80,15 @@ WHERE id = current_setting('test.app')::INT;
 SELECT pg_temp.assert_true((SELECT count(*) FROM application_notifications
     WHERE application_id = current_setting('test.app')::INT AND kind = 'result') = 1, 'one result email');
 
--- claiming marks sent; unclaiming puts them back
+SELECT set_config('test.claim', gen_random_uuid()::text, TRUE);
 SET ROLE service_role;
-SELECT pg_temp.assert_true((SELECT count(*) FROM claim_application_notifications(500)
+SELECT pg_temp.assert_true((SELECT count(*) FROM claim_application_notifications(current_setting('test.claim')::uuid, 500)
     WHERE slug = 'link-test') = 3, 'claims every pending email');
 RESET ROLE;
-SELECT pg_temp.assert_true(NOT EXISTS (SELECT 1 FROM application_notifications
-    WHERE application_id = current_setting('test.app')::INT AND sent_at IS NULL), 'claimed emails are marked sent');
-SELECT unclaim_application_notifications(ARRAY(SELECT id FROM application_notifications
-    WHERE application_id = current_setting('test.app')::INT));
 SELECT pg_temp.assert_true((SELECT count(*) FROM application_notifications
-    WHERE application_id = current_setting('test.app')::INT AND sent_at IS NULL) = 3, 'unclaimed emails are pending again');
+    WHERE claim_id = current_setting('test.claim')::uuid AND sent_at IS NULL) = 3, 'claims wait for delivery');
+SELECT finish_application_notifications(current_setting('test.claim')::uuid, ARRAY[]::integer[]);
+SELECT pg_temp.assert_true((SELECT count(*) FROM application_notifications
+    WHERE application_id = current_setting('test.app')::INT AND sent_at IS NULL AND claim_id IS NULL) = 3, 'failed emails are pending again');
 
 ROLLBACK;
