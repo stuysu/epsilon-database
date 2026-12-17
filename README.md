@@ -218,6 +218,9 @@ is the `results_saved_at` the caller loaded.
   (`purge_application_records()` drops old counters and unknown-ID tries 30
   days after release). Both functions are internal. 067 creates its types and
   tables, so it can't be rerun; `scripts/apply-migration.sh` records it.
+- Apply `069_APPLICATION_REVIEW.sql` before the updated functions and site.
+  It changes the release RPC to require the displayed `results_saved_at` and
+  `updated_at`, and returns a boolean from `record_application_view`.
 - `release_application_results` needs a closed application with results, a
   decision for every submitted ID and a message for each decision used, else
   `application must be closed`, `enter results before releasing`, `N submitted

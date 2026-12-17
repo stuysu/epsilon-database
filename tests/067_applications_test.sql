@@ -1,4 +1,4 @@
--- Run as the schema owner against a disposable/local database after migration 067 (067_SU_APPLICATIONS.sql).
+-- Run as the schema owner against a disposable/local database after migration 069.
 -- Every fixture and mutation is rolled back; failures abort the transaction.
 BEGIN;
 
@@ -135,7 +135,12 @@ SELECT pg_temp.expect_error(format('SELECT post_application_broadcast(%s, ''revi
 SELECT pg_temp.expect_error(format('SELECT set_application_results(%s, ARRAY[''AAAAAAAA''], ARRAY[]::TEXT[], NULL)', current_setting('test.apply_open')), 'application admin required');
 SELECT pg_temp.expect_error(format('SELECT add_released_results(%s, ARRAY[''AAAAAAAA''], ARRAY[]::TEXT[])', current_setting('test.apply_open')), 'application owner required');
 SELECT pg_temp.expect_error(format('SELECT transfer_application_ownership(%s, ''su-applications-student@example.invalid'')', current_setting('test.apply_open')), 'application owner required');
-SELECT pg_temp.expect_error(format('SELECT release_application_results(%s)', current_setting('test.apply_open')), 'application admin required');
+CREATE FUNCTION pg_temp.release_current(app_id INT) RETURNS VOID LANGUAGE sql AS $$
+    SELECT release_application_results(app_id, (SELECT results_saved_at FROM applications WHERE id=app_id),
+        (SELECT updated_at FROM applications WHERE id=app_id));
+$$;
+GRANT EXECUTE ON FUNCTION pg_temp.release_current(INT) TO authenticated;
+SELECT pg_temp.expect_error(format('SELECT pg_temp.release_current(%s)', current_setting('test.apply_open')), 'application admin required');
 SELECT pg_temp.expect_error(format('SELECT * FROM get_application_people(%s)', current_setting('test.apply_open')), 'application admin required');
 SELECT pg_temp.expect_error(format('SELECT get_application_viewer_emails(%s)', current_setting('test.apply_open')), 'application admin required');
 SELECT pg_temp.expect_error(format('SELECT claim_application_email(%s, ''Hi'', repeat(''a'', 64), TRUE)', current_setting('test.apply_closed')), 'application admin required');
@@ -299,8 +304,8 @@ SELECT pg_temp.expect_error('UPDATE applications SET status = ''results_released
 SELECT pg_temp.expect_error('INSERT INTO applications (slug, title, status) VALUES (''pre-released'', ''Pre-released'', ''results_released'')', 'release_application_results');
 SELECT pg_temp.expect_error(format('UPDATE applications SET anonymity = ''full'' WHERE id = %s', current_setting('test.apply_open')), 'anonymity cannot change');
 SELECT pg_temp.expect_error(format('DELETE FROM applications WHERE id = %s', current_setting('test.apply_open')), 'only draft applications');
-SELECT pg_temp.expect_error(format('SELECT release_application_results(%s)', current_setting('test.apply_open')), 'application must be closed');
-SELECT pg_temp.expect_error(format('SELECT release_application_results(%s)', current_setting('test.apply_closed')), 'enter results before releasing');
+SELECT pg_temp.expect_error(format('SELECT pg_temp.release_current(%s)', current_setting('test.apply_open')), 'application must be closed');
+SELECT pg_temp.expect_error(format('SELECT pg_temp.release_current(%s)', current_setting('test.apply_closed')), 'enter results before releasing');
 
 -- Opening, reopening and deadlines.
 SELECT pg_temp.expect_error(format('UPDATE applications SET deadline = now() - interval ''1 hour'', status = ''open'' WHERE id = %s', current_setting('test.apply_draft2')), 'the deadline has already passed');
@@ -446,12 +451,12 @@ SELECT pg_temp.assert_true((SELECT array_agg(details ORDER BY id) = ARRAY[
     FROM application_activity WHERE application_id = current_setting('test.apply_open')::INT AND action = 'viewer_emails_sent'), 'sends logged with a real count, subject and hash');
 SELECT pg_temp.expect_error(format('SELECT claim_application_email(%s, ''Hi'', repeat(''a'', 64), FALSE)', current_setting('test.apply_open')), 'this exact email was already sent');
 SELECT pg_temp.expect_error(format('SELECT claim_application_email(%s, ''Hi'', repeat(''b'', 64), FALSE)', current_setting('test.apply_open')), 'less than 10 minutes ago');
-SELECT pg_temp.expect_error(format('SELECT release_application_results(%s)', current_setting('test.apply_open')), '1 submitted IDs have no decision');
+SELECT pg_temp.expect_error(format('SELECT pg_temp.release_current(%s)', current_setting('test.apply_open')), '1 submitted IDs have no decision');
 SELECT set_application_results(current_setting('test.apply_open')::INT, ARRAY['AAAAAAAA'], ARRAY['BBBBBBBB', 'EEEEEEEE'], pg_temp.saved_at(current_setting('test.apply_open')::INT));
 UPDATE applications SET acceptance_md = ' ' WHERE id = current_setting('test.apply_open')::INT;
-SELECT pg_temp.expect_error(format('SELECT release_application_results(%s)', current_setting('test.apply_open')), 'write the acceptance message first');
+SELECT pg_temp.expect_error(format('SELECT pg_temp.release_current(%s)', current_setting('test.apply_open')), 'write the acceptance message first');
 UPDATE applications SET acceptance_md = 'Welcome!' WHERE id = current_setting('test.apply_open')::INT;
-SELECT release_application_results(current_setting('test.apply_open')::INT);
+SELECT pg_temp.release_current(current_setting('test.apply_open')::INT);
 SELECT pg_temp.expect_error(format('SELECT set_application_results(%s, ARRAY[''CCCCCCCC''], ARRAY[]::TEXT[], %L)', current_setting('test.apply_open'), pg_temp.saved_at(current_setting('test.apply_open')::INT)), 'results cannot change after release');
 SELECT pg_temp.assert_true(add_released_results(current_setting('test.apply_open')::INT, ARRAY['AAAAAAAA', 'ABCDEF12'], ARRAY[]::TEXT[]) = '{"added": 1, "already_decided": 1}'::JSONB, 'decisions can be added after release, never changed');
 SELECT pg_temp.assert_true((SELECT decision = 'accepted' FROM application_results WHERE application_id = current_setting('test.apply_open')::INT AND anonymity_id = 'AAAAAAAA'), 'existing decision kept');
