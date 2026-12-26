@@ -221,6 +221,11 @@ is the `results_saved_at` the caller loaded.
 - Apply `069_APPLICATION_REVIEW.sql` before the updated functions and site.
   It changes the release RPC to require the displayed `results_saved_at` and
   `updated_at`, and returns a boolean from `record_application_view`.
+- `071_APPLICATION_EMAIL_WORKER.sql` needs pg_net. Every minute pg_cron runs
+  `su-apply-email`, which calls `apply-notify` if emails are waiting, using the
+  URL and secret in `private.application_email_worker` (change `url` there if the
+  gateway isn't `http://kong:8000`). Failed emails retry after 30 minutes;
+  anything unsent for 3 days is dropped. Replies are in `net._http_response`.
 - `release_application_results` needs a closed application with results, a
   decision for every submitted ID and a message for each decision used, else
   `application must be closed`, `enter results before releasing`, `N submitted
